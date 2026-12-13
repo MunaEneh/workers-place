@@ -684,12 +684,12 @@ body:has(#intro:not([hidden])) #askAI{display:none!important}
   // ask Netlify AI Gateway (through /api/guide). Returns the answer text, {plan:[...]} for a task plan,
   // {error:'limit'} when the team has asked a lot this hour, or null.
   window.WP_AI=async function(req){if(!online||!pid)return null;await push();
-    var ctl=new AbortController(),t=setTimeout(function(){ctl.abort();},req&&req.kind==='plan'?45000:20000);
+    var ctl=new AbortController(),t=setTimeout(function(){ctl.abort();},req&&req.kind==='plan'?55000:40000);
     try{var r=await fetch('/api/guide',{method:'POST',signal:ctl.signal,headers:{'content-type':'application/json'},body:JSON.stringify(Object.assign({},req,{place:pid}))});
       var j=null;try{j=await r.json();}catch(e){}
       if(j&&j.reason==='quota')return {error:'quota'};
       if(r.status===429||(j&&j.reason==='limit'))return {error:'limit'};
-      if(!r.ok||!j)return null;
+      if(!r.ok||!j||(j.answer===null&&!Array.isArray(j.plan))){try{console.warn('Workers Place guide: no answer',r.status,j&&j.reason,j&&j.detail);}catch(e){}return null;}
       if(Array.isArray(j.plan))return {plan:j.plan};
       return (typeof j.answer==='string'&&j.answer.trim())?j.answer.trim().slice(0,700):null;}
     catch(e){return null;}finally{clearTimeout(t);}};

@@ -41,25 +41,34 @@ export async function candidates(anthropic: Anthropic): Promise<string[]> {
 export const clip = (s: unknown, n: number) => String(s ?? "").slice(0, n);
 export const ready = () => !!(process.env.ANTHROPIC_BASE_URL || process.env.ANTHROPIC_API_KEY);
 
-// Ask the first model that works. Returns the text, or null with why.
-export async function ask(system: string, user: string, max: number): Promise<{ text: string | null; reason?: string }> {
-  const anthropic = new Anthropic();
+// Ask the first model that works. Returns the text, or null with why (and a short detail for the logs and the check page).
+// Each model gets its own time limit and no silent retries, so a slow or busy model can't hold the page past its own wait.
+export async function ask(system: string, user: string, max: number): Promise<{ text: string | null; reason?: string; detail?: string; model?: string }> {
+  const anthropic = new Anthropic({ timeout: max > 500 ? 40_000 : 15_000, maxRetries: 0 });
   const list = await candidates(anthropic);
+  const start = Date.now();
+  let detail = "";
   for (const model of list.slice(0, 3)) {
+    if (Date.now() - start > 45_000) break;
     try {
       const msg = await anthropic.messages.create({
         model, max_tokens: max,
         system: [{ type: "text", text: system }],
         messages: [{ role: "user", content: user }],
       });
-      return { text: msg.content.map((c: any) => (c.type === "text" ? c.text : "")).join(" ").trim() };
+      const text = msg.content.map((c: any) => (c.type === "text" ? c.text : "")).join(" ").trim();
+      if (text) return { text, model };
+      detail = `${model}: empty answer`;
     } catch (e: any) {
-      console.error("model", model, e?.status, e?.message);
-      if (e?.status === 404 || (e?.status === 400 && /model/i.test(String(e?.message)))) { bad.add(model); continue; }
-      break;
+      const status = Number(e?.status) || 0;
+      detail = clip(`${model}: ${status || e?.name || "error"} ${String(e?.message ?? "").replace(/\s+/g, " ")}`, 220);
+      console.error("model", detail);
+      if (status === 404 || (status === 400 && /model/i.test(String(e?.message)))) bad.add(model);
+      // a key or billing refusal is the same for every model, so stop; anything else, try the next model
+      if (status === 401 || status === 402 || status === 403) break;
     }
   }
-  return { text: null, reason: list.length ? "error" : "no model" };
+  return { text: null, reason: list.length ? "error" : "no model", detail: detail || undefined };
 }
 
 export async function bump(bucket: string): Promise<number> {

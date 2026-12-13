@@ -41,6 +41,15 @@ export default async (req: Request) => {
   if (req.method === "GET") {
     // health check, no model call: is AI Gateway set up, and can we see a model?
     if (!ready()) return Response.json({ ready: false, reason: "AI Gateway isn't active on this site yet." });
+    // /api/guide?try=1 asks a model for five words, to show whether a real answer comes back and, if not, why
+    if (new URL(req.url).searchParams.get("try")) {
+      const visitor = req.headers.get("x-nf-client-connection-ip") || "anon";
+      const hour = new Date().toISOString().slice(0, 13), day = new Date().toISOString().slice(0, 10);
+      const [v, d] = await Promise.all([bump(`t:${visitor}:${hour}`), bump(`d:${day}`)]).catch(() => [0, 0]);
+      if (v > 10 || d > LIMITS.day) return Response.json({ ok: false, reason: "limit" }, { status: 429 });
+      const r = await ask(BASE, "Say hello to the team in five words.", 30);
+      return Response.json({ ok: r.text !== null, model: r.model ?? null, answer: r.text, reason: r.reason ?? "ok", detail: r.detail ?? null });
+    }
     const list = await candidates(new Anthropic()).catch(() => []);
     return Response.json({ ready: list.length > 0, models: list.length, reason: list.length ? "ok" : "No Claude model found through AI Gateway." });
   }
@@ -86,6 +95,6 @@ export default async (req: Request) => {
   }
   // a failed answer doesn't use up the question
   if (quota) await unbump(quota).catch(() => {});
-  return Response.json({ answer: null, reason: r.reason });
+  return Response.json({ answer: null, reason: r.reason, detail: r.detail ?? null });
 };
 export const config: Config = { path: "/api/guide", method: ["GET", "POST"] };
