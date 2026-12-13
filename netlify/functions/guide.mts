@@ -1,17 +1,17 @@
 import type { Config } from "@netlify/functions";
 import Anthropic from "@anthropic-ai/sdk";
-import { db, candidates, clip, ready, ask, bump, unbump, BASE, briefPart as bp, SPOTLIGHT, LIMITS, QUESTIONS } from "../lib/ai.mts";
+import { db, candidates, clip, ready, ask, bump, BASE, briefPart as bp, SPOTLIGHT, LIMITS } from "../lib/ai.mts";
 
 // The village guides answer through Netlify AI Gateway, using the place's project brief
 // (stored in Netlify Database) and a short summary of the team's progress sent by the page.
 const ID = /^[a-z0-9]{6,24}$/;
 const BRIEF_MAX = 40_000;
 
-async function overLimit(place: string, visitor: string): Promise<boolean> {
-  const now = new Date(), hour = now.toISOString().slice(0, 13), day = now.toISOString().slice(0, 10);
+// No per-person, per-place or per-visitor limits: only a daily ceiling for the whole site, so Netlify credits can't run away.
+async function overLimit(): Promise<boolean> {
+  const day = new Date().toISOString().slice(0, 10);
   if (Math.random() < 0.02) await db.sql`DELETE FROM ai_uses WHERE at < NOW() - INTERVAL '2 days'`;
-  const [p, v, d] = await Promise.all([bump(`p:${place}:${hour}`), bump(`v:${visitor}:${hour}`), bump(`d:${day}`)]);
-  return p > LIMITS.place || v > LIMITS.visitor || d > LIMITS.day;
+  return (await bump(`d:${day}`)) > LIMITS.day;
 }
 
 function prompts(kind: string, body: any, brief: string) {
@@ -61,20 +61,12 @@ export default async (req: Request) => {
   if (kind === "ask" && !clip(body?.q, 300).trim()) return Response.json({ answer: null });
   const place = String(body?.place || "");
   if (!ID.test(place)) return Response.json({ answer: null, reason: "place" }, { status: 400 });
-  let brief = "", quota = "";
+  let brief = "";
   try {
     const [row] = await db.sql<{ brief: string | null }>`SELECT state->'brief'->>'text' AS brief FROM places WHERE id = ${place}`;
     if (!row) return Response.json({ answer: null, reason: "place" }, { status: 404 });
     brief = clip(row.brief, BRIEF_MAX);
-    const visitor = req.headers.get("x-nf-client-connection-ip") || "anon";
-    if (await overLimit(place, visitor)) return Response.json({ answer: null, reason: "limit" }, { status: 429 });
-    if (kind === "ask") {
-      // each teammate gets QUESTIONS guide questions a day, counted on their own calendar day
-      const who = /^[\w-]{1,40}$/.test(String(body?.who)) ? String(body.who) : "anon";
-      const d = String(body?.day || ""), near = /^\d{4}-\d{2}-\d{2}$/.test(d) && Math.abs(Date.parse(d + "T12:00:00Z") - Date.now()) < 1.6 * 864e5;
-      quota = `q:${place}:${who}:${near ? d : new Date().toISOString().slice(0, 10)}`;
-      if ((await bump(quota)) > QUESTIONS) return Response.json({ answer: null, reason: "quota" }, { status: 429 });
-    }
+    if (await overLimit()) return Response.json({ answer: null, reason: "limit" }, { status: 429 });
   } catch (e) {
     console.error("guide db", e);
     return Response.json({ answer: null, reason: "db" }, { status: 500 });
@@ -93,8 +85,6 @@ export default async (req: Request) => {
       return Response.json({ plan: tasks });
     } catch (e) { console.error("plan json", e); return Response.json({ answer: null, reason: "error" }); }
   }
-  // a failed answer doesn't use up the question
-  if (quota) await unbump(quota).catch(() => {});
   return Response.json({ answer: null, reason: r.reason, detail: r.detail ?? null });
 };
 export const config: Config = { path: "/api/guide", method: ["GET", "POST"] };

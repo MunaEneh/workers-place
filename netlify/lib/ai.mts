@@ -5,8 +5,7 @@ import { getDatabase } from "@netlify/database";
 // finding a model through Netlify AI Gateway, asking it, and counting use.
 export const db = getDatabase();
 const PROVIDERS_URL = "https://api.netlify.com/api/v1/ai-gateway/providers/detailed";
-export const LIMITS = { place: 60, visitor: 80, day: 1500 }; // per hour, per hour, per day
-export const QUESTIONS = 3; // guide questions per teammate per day
+export const LIMITS = { day: 1500 }; // AI calls per day for the whole site, to protect Netlify credits
 
 let cache: { list: string[]; at: number } | null = null;
 const bad = new Set<string>();
