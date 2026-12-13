@@ -1,0 +1,10 @@
+{
+  "name": "workers-place",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@netlify/database": "^2.0.4",
+    "@netlify/functions": "^7.0.0"
+  }
+}
