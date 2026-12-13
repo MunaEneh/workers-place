@@ -16,10 +16,13 @@ const bad = new Set<string>();
 export async function candidates(anthropic: Anthropic): Promise<string[]> {
   if (cache && Date.now() - cache.at < 6 * 36e5 && cache.list.length) return cache.list.filter((m) => !bad.has(m));
   const ids = new Set<string>();
+  // The provider list names each model as a key: { providers: { anthropic: { models: { "claude-…": { pricing } } } } }.
+  // Look at keys as well as values, so either shape is found.
+  const isId = (s: string) => /^claude-[a-z0-9.\-]+$/.test(s);
   const walk = (v: any) => {
-    if (typeof v === "string") { if (/^claude-[a-z0-9.\-]+$/.test(v)) ids.add(v); }
+    if (typeof v === "string") { if (isId(v)) ids.add(v); }
     else if (Array.isArray(v)) v.forEach(walk);
-    else if (v && typeof v === "object") Object.values(v).forEach(walk);
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { if (isId(k)) ids.add(k); walk(x); }
   };
   try {
     const r = await fetch(PROVIDERS_URL, { signal: AbortSignal.timeout(5000) });
