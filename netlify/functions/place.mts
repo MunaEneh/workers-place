@@ -18,6 +18,41 @@ const newId = () => {
 const json = (body: unknown, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
 
+// A change is one op on a path in the shared state: set a value, add to a number (inc),
+// or append items to a list (add). Numbers and lists then merge when two people save at once.
+type Op = { op: "set" | "inc" | "add"; path: string[]; value?: unknown; by?: number; items?: unknown[] };
+const okPath = (p: unknown): p is string[] =>
+  Array.isArray(p) && p.length >= 1 && p.length <= 3 && p.every((k) => typeof k === "string" && k.length > 0 && k.length <= 40 && !BAD.has(k)) &&
+  !PERSONAL.has(p[0]) && (p[0] !== "people" || p.length >= 2);
+function toOps(body: any): Op[] {
+  const ops: Op[] = [];
+  if (Array.isArray(body?.ops)) {
+    for (const o of body.ops.slice(0, 2000)) {
+      if (!o || !okPath(o.path)) continue;
+      if (o.op === "inc" && Number.isFinite(o.by)) ops.push({ op: "inc", path: o.path, by: Number(o.by) });
+      else if (o.op === "add" && Array.isArray(o.items)) ops.push({ op: "add", path: o.path, items: o.items.slice(0, 500) });
+      else if (o.op === "set") ops.push({ op: "set", path: o.path, value: o.value === undefined ? null : o.value });
+    }
+    return ops;
+  }
+  // older pages send {patch:{keys, people}}: whole values
+  const patch = body && typeof body.patch === "object" ? body.patch : {};
+  for (const [k, v] of Object.entries(patch.keys || {})) if (k !== "people" && okPath([k])) ops.push({ op: "set", path: [k], value: v });
+  for (const [k, v] of Object.entries(patch.people || {})) if (okPath(["people", k]) && v && typeof v === "object") ops.push({ op: "set", path: ["people", k], value: v });
+  return ops;
+}
+function apply(state: any, o: Op) {
+  let obj = state;
+  for (const k of o.path.slice(0, -1)) {
+    if (!obj[k] || typeof obj[k] !== "object" || Array.isArray(obj[k])) obj[k] = {};
+    obj = obj[k];
+  }
+  const last = o.path[o.path.length - 1];
+  if (o.op === "inc") obj[last] = (typeof obj[last] === "number" ? obj[last] : 0) + (o.by as number);
+  else if (o.op === "add") obj[last] = (Array.isArray(obj[last]) ? obj[last] : []).concat(o.items);
+  else obj[last] = o.value;
+}
+
 export default async (req: Request) => {
   const url = new URL(req.url);
   const id = url.searchParams.get("id") || "";
@@ -43,30 +78,24 @@ export default async (req: Request) => {
       if (text.length > MAX_BODY) return json({ error: "Too much at once." }, 413);
       let body: any;
       try { body = JSON.parse(text); } catch { return json({ error: "Bad data." }, 400); }
-      const patch = body && typeof body.patch === "object" ? body.patch : {};
-      const keys: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(patch.keys || {})) {
-        if (k === "people" || PERSONAL.has(k) || BAD.has(k) || k.length > 40) continue;
-        keys[k] = v;
+      const ops = toOps(body);
+      if (!ops.length) return json({ error: "Nothing to save." }, 400);
+      // read, apply the changes in order, and write back only if nobody else wrote in between
+      for (let tryN = 0; tryN < 6; tryN++) {
+        const [cur] = await db.sql<{ state: any; version: number }>`SELECT state, version FROM places WHERE id = ${id}`;
+        if (!cur) return json({ error: "Place not found." }, 404);
+        const state = cur.state && typeof cur.state === "object" ? cur.state : {};
+        ops.forEach((o) => apply(state, o));
+        const out = JSON.stringify(state);
+        if (out.length > MAX_STATE) return json({ error: "This place is full." }, 413);
+        const [row] = await db.sql<{ version: number }>`
+          UPDATE places SET state = ${out}::jsonb, version = version + 1, updated_at = NOW()
+          WHERE id = ${id} AND version = ${cur.version}
+          RETURNING version`;
+        if (row) return json({ id, version: row.version });
+        await new Promise((r) => setTimeout(r, 30 + Math.random() * 120));
       }
-      const people: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(patch.people || {})) {
-        if (BAD.has(k) || k.length > 40 || !v || typeof v !== "object") continue;
-        people[k] = v;
-      }
-      const hasPeople = Object.keys(people).length > 0;
-      const [row] = await db.sql<{ version: number; size: number }>`
-        UPDATE places SET
-          state = (state || ${JSON.stringify(keys)}::jsonb)
-                  || CASE WHEN ${hasPeople}::boolean
-                       THEN jsonb_build_object('people', COALESCE(state->'people', '{}'::jsonb) || ${JSON.stringify(people)}::jsonb)
-                       ELSE '{}'::jsonb END,
-          version = version + 1,
-          updated_at = NOW()
-        WHERE id = ${id} AND pg_column_size(state) < ${MAX_STATE}
-        RETURNING version`;
-      if (!row) return json({ error: "Place not found or full." }, 404);
-      return json({ id, version: row.version });
+      return json({ error: "Busy, try again." }, 409);
     }
     return json({ error: "Method not allowed" }, 405);
   } catch (e) {
